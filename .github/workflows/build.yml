@@ -1,0 +1,284 @@
+name: Build Morri IPA
+
+# ──────────────────────────────────────────────────────────────
+# 用法：
+#   仓库根目录放这些文件即可（文件名里带关键字就行，不用改名）：
+#     · grabbed-files.zip      ← grabbed 的抓取包（名字里含 grab）。grabbed 更新时，直接替换这个 zip
+#     · UwU20260925文件版.zip   ← UwU 文件包（名字里含 uwu），只用来取 Community 页面
+#     · app-icon.jpeg           ← App 图标（也认 IMG_1452.jpeg），不用是正方形，会自动居中裁成方形
+#   然后在 Actions 里手动运行 "Build Morri IPA"。
+#   以后所有改动都只在这个 build.yml 里做，不用动 zip 里面的文件。
+# ──────────────────────────────────────────────────────────────
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Unpack grabbed and UwU, assemble www
+        run: |
+          set -e
+          brew install unar
+          rm -rf temp_uwu temp_grab www
+          mkdir -p temp_uwu temp_grab www
+
+          # 1. 找压缩包（按名字关键字，不怕改名/带 _1_）
+          UWU_ARCHIVE=$(ls -1 | grep -iE 'uwu.*\.(zip|rar)$' | head -n 1 || true)
+          GRAB_ARCHIVE=$(ls -1 | grep -iE 'grab.*\.zip$' | head -n 1 || true)
+          if [ -z "$GRAB_ARCHIVE" ]; then
+            GRAB_ARCHIVE=$(ls -1 | grep -iE '\.zip$' | grep -viE 'uwu' | head -n 1 || true)
+          fi
+          if [ -z "$UWU_ARCHIVE" ]; then echo "::error::仓库根目录没找到 UwU 压缩包（文件名需含 uwu）"; exit 1; fi
+          if [ -z "$GRAB_ARCHIVE" ]; then echo "::error::仓库根目录没找到 grabbed 压缩包（文件名需含 grab）"; exit 1; fi
+          echo "UwU 包: $UWU_ARCHIVE"
+          echo "grabbed 包: $GRAB_ARCHIVE"
+          unar -f -o temp_uwu "$UWU_ARCHIVE"
+          unar -f -o temp_grab "$GRAB_ARCHIVE"
+
+          # 2. UwU 网站根目录（取最浅的 index.html）
+          UWU_INDEX=$(find temp_uwu -name index.html -not -path '*__MACOSX*' | awk '{print length, $0}' | sort -n | head -n 1 | cut -d' ' -f2-)
+          if [ -z "$UWU_INDEX" ]; then echo "::error::UwU 包里没有 index.html"; exit 1; fi
+          UWU_ROOT="$PWD/$(dirname "$UWU_INDEX")"
+
+          # 3. grabbed 网站根目录（含 id="home-screen" 的那个 index.html）
+          SITE_INDEX=""
+          while IFS= read -r f; do
+            if grep -q 'id="home-screen"' "$f"; then SITE_INDEX="$f"; break; fi
+          done < <(find temp_grab -name index.html -not -path '*__MACOSX*' | awk '{print length, $0}' | sort -n | cut -d' ' -f2-)
+          if [ -z "$SITE_INDEX" ]; then echo "::error::grabbed 包里没找到主页 index.html"; exit 1; fi
+          SITE_DIR=$(dirname "$SITE_INDEX")
+
+          # 4. grabbed 的页面用 ../ 引用同级的 cdn/字体/图片目录，所以要整包（output 目录）一起拷进去，
+          #    再在 www 根放一个跳转页指向真正的主页
+          if grep -qE '(src|href)="\.\./' "$SITE_INDEX"; then
+            OUT_ROOT=$(dirname "$SITE_DIR")
+            cp -R "$OUT_ROOT"/. www/
+            SITE_REL="${SITE_DIR#$OUT_ROOT/}"
+            printf '%s' "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\"><script>location.replace('$SITE_REL/index.html'+location.search+location.hash)</script></head><body></body></html>" > www/index.html
+            SITE_WWW="$PWD/www/$SITE_REL"
+          else
+            cp -R "$SITE_DIR"/. www/
+            SITE_WWW="$PWD/www"
+          fi
+          echo "主页目录: $SITE_WWW"
+          echo "SITE_WWW=$SITE_WWW" >> "$GITHUB_ENV"
+          echo "UWU_ROOT=$UWU_ROOT" >> "$GITHUB_ENV"
+
+      - name: Apply Morri patches (匿名箱桌面化 / Community / UwU 原版主题)
+        run: |
+          cat > /tmp/patch_morri.js << 'EOF'
+          const fs = require('fs'), path = require('path');
+          const SITE = process.env.SITE_WWW, UWU = process.env.UWU_ROOT;
+          if (!SITE || !UWU) { console.error('缺少 SITE_WWW / UWU_ROOT'); process.exit(1); }
+          let warns = 0;
+          const warn = m => { warns++; console.log('::warning::' + m); };
+          const P = f => path.join(SITE, f);
+          const exists = f => fs.existsSync(P(f));
+          function patch(file, label, fn) {
+            if (!exists(file)) return warn(label + '：找不到 ' + file + '（grabbed 可能改了结构）');
+            const before = fs.readFileSync(P(file), 'utf8');
+            let after;
+            try { after = fn(before); } catch (e) { return warn(label + '：出错 ' + e.message); }
+            if (after == null || after === before) return warn(label + '：没找到要改的位置（grabbed 更新后这一处可能已变化）');
+            fs.writeFileSync(P(file), after, 'utf8');
+            console.log('OK  ' + label);
+          }
+          function extractBlockById(html, id) {
+            const m = new RegExp('<([a-zA-Z0-9]+)\\b[^>]*\\bid\\s*=\\s*["\']' + id + '["\'][^>]*>', 'i').exec(html);
+            if (!m) return null;
+            const tag = m[1].toLowerCase(), start = m.index;
+            const re = new RegExp('<(\\/?)' + tag + '\\b[^>]*>', 'gi');
+            re.lastIndex = start + m[0].length;
+            let depth = 1, t;
+            while ((t = re.exec(html)) !== null) {
+              if (t[1] === '/') { if (--depth === 0) return { start, end: t.index + t[0].length }; }
+              else if (!/\/>\s*$/.test(t[0])) depth++;
+            }
+            return null;
+          }
+          const uwuHtml = fs.readFileSync(path.join(UWU, 'index.html'), 'utf8').replace(/\r\n/g, '\n');
+
+          // ───────── 1. index.html：匿名箱独立成桌面应用，原位置换成 UwU 的 Community ─────────
+          patch('index.html', '首页结构（匿名箱独立 / Community 回到底栏）', html => {
+            const uBlk = extractBlockById(uwuHtml, 'phone-screen');
+            const gBlk = extractBlockById(html, 'phone-screen');
+            if (!uBlk || !gBlk) return null;
+            const community = uwuHtml.slice(uBlk.start, uBlk.end);
+            const ohni = '<div id="ohni-screen" class="screen">\n        <!-- Oh!匿 匿名提问箱：桌面独立应用，内容由 js/modules/ohni.js 渲染 -->\n        <div id="ohni-root" class="ohni-root"></div>\n    </div>\n\n    ';
+            html = html.slice(0, gBlk.start) + ohni + community + html.slice(gBlk.end);
+            const uBtn = /<button class="nav-item" title="电话" data-target="phone-screen"[\s\S]*?<\/button>/.exec(uwuHtml);
+            const gBtnRe = /<button class="nav-item" title="Oh!匿" data-target="phone-screen"[\s\S]*?<\/button>/;
+            if (uBtn && gBtnRe.test(html)) html = html.replace(gBtnRe, () => uBtn[0].replace('title="电话"', 'title="Community"'));
+            else warn('底栏第三个按钮没替换成功，请检查');
+            html = html.replace(/(<img\b[^>]*?\bsrc=")index\.html(")/g, '$1$2');           // 抓取工具留下的 src="index.html"
+            if (html.indexOf('theme_uwu.css') < 0) html = html.replace(/<\/head>/i, '    <link rel="stylesheet" href="css/modules/theme_uwu.css">\n</head>');
+            return html;
+          });
+          const cd = path.join(UWU, 'community_detail.html');
+          if (fs.existsSync(cd)) fs.copyFileSync(cd, P('community_detail.html')); else warn('UwU 里没找到 community_detail.html');
+
+          // ───────── 2. Oh!匿 脱离底栏 ─────────
+          patch('js/modules/ohni.js', 'ohni.js 改挂到 ohni-screen', s => {
+            if (s.indexOf('phone-screen') < 0) return null;
+            s = s.replace(/phone-screen/g, 'ohni-screen');
+            s = s.replace(/#global-bottom-nav \.nav-item\[data-target="ohni-screen"\]/g, '.app-icon[data-target="ohni-screen"]');
+            s = s.replace(/: 'chat-list-screen'; if \(typeof switchScreen/, ": 'home-screen'; if (typeof switchScreen");
+            return s;
+          });
+          patch('css/modules/ohni.css', 'ohni.css 选择器', s => s.indexOf('#phone-screen') < 0 ? null : s.replace(/#phone-screen/g, '#ohni-screen'));
+          patch('js/modules/chat_render.js', '聊天未读判断加入 ohni-screen', s => s.replace("'phone-screen', 'more-screen'].includes", "'phone-screen', 'ohni-screen', 'more-screen'].includes"));
+
+          // ───────── 3. 桌面图标 + 自定义里可换图标 ─────────
+          const MAIL = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" shape-rendering="crispEdges"><rect x="3" y="5" width="18" height="2" fill="#000"/><rect x="3" y="17" width="18" height="2" fill="#000"/><rect x="2" y="7" width="2" height="10" fill="#000"/><rect x="20" y="7" width="2" height="10" fill="#000"/><rect x="4" y="7" width="16" height="10" fill="#fff"/><rect x="4" y="7" width="2" height="2" fill="#000"/><rect x="6" y="9" width="2" height="2" fill="#000"/><rect x="8" y="11" width="2" height="2" fill="#000"/><rect x="10" y="13" width="4" height="2" fill="#000"/><rect x="14" y="11" width="2" height="2" fill="#000"/><rect x="16" y="9" width="2" height="2" fill="#000"/><rect x="18" y="7" width="2" height="2" fill="#000"/></svg>';
+          patch('js/db.js', '默认图标 ohni-screen', s => s.includes("'ohni-screen'") ? null : s.replace('const defaultIcons = {', "const defaultIcons = {\n    'ohni-screen': {name: '匿名箱', url: 'data:image/svg+xml;utf8,' + encodeURIComponent('" + MAIL + "')},"));
+          patch('js/db.js', '默认桌面顺序加入匿名箱', s => s.includes("'app-ohni'") ? null : s.replace(/'app-reader',/g, "'app-reader', 'app-ohni',"));
+          patch('js/modules/settings_customize.js', '自定义里的图标列表', s => s.replace("'reader-bookshelf-screen', 'placeholder-app'", "'reader-bookshelf-screen', 'ohni-screen', 'placeholder-app'"));
+          patch('js/modules/settings_customize.js', '重置桌面顺序', s => s.includes("'app-ohni'") ? null : s.replace(/'app-reader',/g, "'app-reader', 'app-ohni',"));
+          patch('js/ui.js', '桌面加入匿名箱应用', s => {
+            const anchor = "        'app-placeholder': `";
+            if (s.indexOf(anchor) < 0) return null;
+            const item = "        'app-ohni': `<div class=\"grid-item-1x1\" data-id=\"app-ohni\"><a href=\"#\" class=\"app-icon\" data-target=\"ohni-screen\"><img src=\"${getIcon('ohni-screen')}\" alt=\"匿名箱\" class=\"icon-img\"><span class=\"app-name\">${defaultIcons['ohni-screen'].name}</span></a></div>`,\n";
+            return s.replace(anchor, item + anchor);
+          });
+
+          // ───────── 4. 界面主题：新增「UwU 原版」（纯黑白） ─────────
+          patch('js/modules/theme.js', '界面主题加入 UwU 原版', s => {
+            if (s.includes("id: 'uwu'")) return null;
+            const a = "{ id: 'ins', name: '白昼默片', desc: '黑白线条 · 多动画效果' }";
+            if (s.indexOf(a) < 0) return null;
+            s = s.replace(a, a + ",\n        { id: 'uwu', name: 'UwU 原版', desc: '最初的 UwU 界面 · 纯黑白' }");
+            s = s.replace("const KEY = 'ui-skin';", "const KEY = 'ui-skin';\n    window.__applySkinSheets = function (s) { document.querySelectorAll('link[rel=\"stylesheet\"][href*=\"ui_unified.css\"]').forEach(function (l) { l.disabled = (s === 'uwu'); }); };");
+            s = s.replace("let skin = 'classic';", "let skin = 'uwu';");
+            s = s.replace("try { skin = find(localStorage.getItem(KEY)).id; } catch (e) {}", "try { var __sv = localStorage.getItem(KEY); if (__sv) skin = find(__sv).id; } catch (e) {}");
+            s = s.replace(/document\.documentElement\.setAttribute\('data-skin', skin\);/g, "$& try { window.__applySkinSheets(skin); } catch (e) {}");
+            return s;
+          });
+          fs.writeFileSync(P('css/modules/theme_uwu.css'), `/* UwU 原版主题：只要黑白灰，不要黄色。ui_unified.css 在该主题下由 theme.js 关闭 */
+          html[data-skin="uwu"]:not([data-ui="dark"]) {
+              --bg-color: #f2f2f2;
+              --primary-color: #dcdcdc;
+              --accent-color: #f2f2f2;
+              --secondary-color: #b6b6b6;
+              --text-color: #1c1c1c;
+              --white-color: #1c1c1c;
+              --top-pinned-bg: #e6e6e6;
+              --nav-active-icon-color: #000000;
+              --online-status-color: #8a8a8a;
+          }
+          html[data-skin="uwu"] .kkt-item-icon,
+          html[data-skin="uwu"] .kkt-item-icon * { filter: grayscale(1); }
+          html[data-skin="uwu"] .grid-view .wb-folder-icon,
+          html[data-skin="uwu"] .list-view .wb-folder-icon { color: #8e8e93; fill: #8e8e93; }
+          html[data-skin="uwu"] .journal-card-actions .favorite-journal-btn .star-solid { fill: #1c1c1c; }
+          html[data-skin="uwu"] .storage-segment.chats, html[data-skin="uwu"] .storage-legend-color.chats { background-color: #1c1c1c; }
+          html[data-skin="uwu"] .storage-segment.contacts, html[data-skin="uwu"] .storage-legend-color.contacts { background-color: #6b6b6b; }
+          html[data-skin="uwu"] .storage-segment.worldbooks, html[data-skin="uwu"] .storage-legend-color.worldbooks { background-color: #a0a0a0; }
+          html[data-skin="uwu"] .storage-segment.personas, html[data-skin="uwu"] .storage-legend-color.personas { background-color: #cfcfcf; }
+          html[data-skin="uwu"] .shop-item-card.ad-item { border-color: #bdbdbd; background: #fafafa; }
+          `, 'utf8');
+          console.log('完成，警告数：' + warns);
+          EOF
+          node /tmp/patch_morri.js
+
+      - name: Initialize Capacitor iOS Project
+        run: |
+          npm init -y
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/ios@6 @capacitor/keyboard@6 @capacitor/device@6 @capacitor/local-notifications@6 @capacitor/filesystem@6 @capacitor/share@6
+          cat << 'EOF' > capacitor.config.json
+          {
+            "appId": "com.custom.miniphone",
+            "appName": "Morri：",
+            "webDir": "www",
+            "backgroundColor": "#1a1a1c",
+            "server": {
+              "androidScheme": "http",
+              "iosScheme": "http"
+            },
+            "plugins": {
+              "CapacitorHttp": {
+                "enabled": true
+              },
+              "Keyboard": {
+                "resize": "native",
+                "hideFormAccessoryBar": true
+              },
+              "SplashScreen": {
+                "launchShowDuration": 0,
+                "launchAutoHide": true
+              },
+              "LocalNotifications": {
+                "iconColor": "#111111"
+              }
+            }
+          }
+          EOF
+          npx cap add ios
+
+      - name: Allow Local HTTP Networking and set app name
+        run: |
+          PLIST="ios/App/App/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PLIST" || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST" || true
+          /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PLIST" || true
+          # 桌面显示的名字：Morri：（带全角冒号）
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Morri：" "$PLIST" || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Morri：" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$PLIST"
+
+      - name: Custom App Icon
+        run: |
+          # 图标要烧进工程（Assets），系统通知/设置里显示的才是它。
+          # 仓库根目录放 app-icon.png/.jpg/.jpeg（也认 IMG_1452.*）；不是正方形会自动居中裁成正方形。
+          SRC=""
+          for pat in 'app-icon.*' 'IMG_1452.*'; do
+            if [ -z "$SRC" ]; then
+              SRC=$(find . -maxdepth 2 -type f -iname "$pat" -not -path './node_modules/*' -not -path './ios/*' -not -path './www/*' -not -path './.git/*' | head -n 1)
+            fi
+          done
+          if [ -z "$SRC" ]; then
+            echo "::error::没有找到图标！请把图片命名为 app-icon.jpeg（或保持 IMG_1452.jpeg）放在仓库根目录后重新构建。"
+            exit 1
+          fi
+          echo "使用图标文件：$SRC"
+          W=$(sips -g pixelWidth "$SRC" | awk '/pixelWidth/{print $2}')
+          H=$(sips -g pixelHeight "$SRC" | awk '/pixelHeight/{print $2}')
+          if [ "$W" -lt "$H" ]; then S=$W; else S=$H; fi
+          echo "原图 ${W}x${H}，居中裁成 ${S}x${S}"
+          ICONSET="ios/App/App/Assets.xcassets/AppIcon.appiconset"
+          sips -s format png -c "$S" "$S" "$SRC" --out /tmp/icon-sq.png
+          # 去掉透明通道（先转 jpeg 再转回 png）并缩放到 1024
+          sips -s format jpeg -z 1024 1024 /tmp/icon-sq.png --out /tmp/icon-flat.jpg
+          sips -s format png /tmp/icon-flat.jpg --out /tmp/icon-1024.png
+          for f in "$ICONSET"/*.png; do [ -f "$f" ] && cp /tmp/icon-1024.png "$f"; done
+          cp /tmp/icon-1024.png "$ICONSET/AppIcon-512@2x.png"
+          ls -la "$ICONSET"
+
+      - name: Build Unsigned IPA
+        run: |
+          npx cap sync ios
+          cd ios/App
+          xcodebuild -workspace App.xcworkspace \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/App.xcarchive \
+            archive CODE_SIGNING_ALLOWED=NO
+          mkdir -p build/Payload
+          cp -r build/App.xcarchive/Products/Applications/App.app build/Payload/
+          cd build
+          zip -r Morri.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Morri-IPA
+          path: ios/App/build/Morri.ipa
